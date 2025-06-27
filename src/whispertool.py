@@ -7,6 +7,7 @@
 # ///
 # pyright: basic
 import argparse
+import logging
 import os
 import signal
 import sys
@@ -19,9 +20,21 @@ from pathlib import Path
 import subprocess
 import pyaudio
 
+# Set up logging
+logging.basicConfig(
+    level=logging.DEBUG,
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    handlers=[
+        logging.FileHandler("/tmp/whispertool.log"),
+        logging.StreamHandler(sys.stderr),
+    ],
+)
+logger = logging.getLogger("whispertool")
+
 
 class AudioRecorder:
     def __init__(self, device_id=None):
+        logger.info(f"Initializing AudioRecorder with device_id={device_id}")
         self.recording = False
         self.audio_data = []
         self.stream = None
@@ -32,6 +45,7 @@ class AudioRecorder:
 
     def get_16khz_input_device(self):
         """Find an audio input device that supports 16kHz recording."""
+        logger.debug("Starting audio device search")
         audio = pyaudio.PyAudio()
         try:
             # If a specific device was requested, try it first
@@ -48,6 +62,9 @@ class AudioRecorder:
                             input_channels=1,
                             input_format=pyaudio.paInt16,
                         ):
+                            logger.info(
+                                f"Using specified device {self.specified_device_id}: {device_info['name']}"
+                            )
                             return self.specified_device_id, device_info["name"]
                 except (ValueError, OSError):
                     pass
@@ -63,6 +80,9 @@ class AudioRecorder:
                     input_channels=1,
                     input_format=pyaudio.paInt16,
                 ):
+                    logger.info(
+                        f"Using default device {default_device}: {default_device_info['name']}"
+                    )
                     return default_device, default_device_info["name"]
             except (ValueError, OSError):
                 pass
@@ -79,6 +99,9 @@ class AudioRecorder:
                             input_channels=1,
                             input_format=pyaudio.paInt16,
                         ):
+                            logger.info(
+                                f"Using fallback device {i}: {device_info['name']}"
+                            )
                             return i, device_info["name"]
                     except (ValueError, OSError):
                         continue
@@ -162,54 +185,72 @@ class AudioRecorder:
             self.recording = False
 
         # Wait for recording thread to finish
+        logger.debug("Waiting for recording thread to finish")
         record_thread.join(timeout=1)
+        if record_thread.is_alive():
+            logger.warning("Recording thread did not finish within timeout")
 
+        logger.info("Recording process completed")
         return True
 
     def stop_recording(self):
         """Stop recording and return the recorded audio data."""
+        logger.info("Attempting to stop recording")
         if not self.lock_file.exists():
+            logger.warning("No lock file found, no recording in progress")
             print("No recording in progress", file=sys.stderr)
             return None
 
         # Read PID from lock file and send signal
         try:
             pid = int(self.lock_file.read_text().strip())
+            logger.debug(f"Sending SIGUSR1 to PID {pid}")
             os.kill(pid, signal.SIGUSR1)
 
             # Wait for the process to finish and clean up
+            logger.debug("Waiting for process to finish")
             time.sleep(1)
             if self.lock_file.exists():
+                logger.debug("Removing lock file")
                 self.lock_file.unlink()
 
         except (ProcessLookupError, ValueError) as e:
+            logger.error(f"Error stopping recording: {e}")
             print(f"Error stopping recording: {e}", file=sys.stderr)
             if self.lock_file.exists():
                 self.lock_file.unlink()
 
+        logger.info("Stop recording completed")
         return True
 
     def cancel_recording(self):
         """Cancel recording in progress without processing."""
+        logger.info("Attempting to cancel recording")
         if not self.lock_file.exists():
+            logger.warning("No lock file found, no recording in progress")
             print("No recording in progress", file=sys.stderr)
             return None
 
         # Read PID from lock file and send SIGTERM to cancel
         try:
             pid = int(self.lock_file.read_text().strip())
+            logger.debug(f"Sending SIGTERM to PID {pid}")
             os.kill(pid, signal.SIGTERM)
 
             # Wait for the process to terminate and clean up
+            logger.debug("Waiting for process to terminate")
             time.sleep(1)
             if self.lock_file.exists():
+                logger.debug("Removing lock file")
                 self.lock_file.unlink()
 
         except (ProcessLookupError, ValueError) as e:
+            logger.error(f"Error canceling recording: {e}")
             print(f"Error canceling recording: {e}", file=sys.stderr)
             if self.lock_file.exists():
                 self.lock_file.unlink()
 
+        logger.info("Cancel recording completed")
         return True
 
     def save_audio(self, filename):
@@ -254,25 +295,42 @@ class AudioRecorder:
 
     def cleanup(self):
         """Clean up audio resources."""
+        logger.info("Starting cleanup")
         self.recording = False
         if self.stream:
-            self.stream.stop_stream()
-            self.stream.close()
+            logger.debug("Stopping and closing audio stream")
+            try:
+                self.stream.stop_stream()
+                self.stream.close()
+            except Exception as e:
+                logger.error(f"Error closing stream: {e}")
         if self.audio:
-            self.audio.terminate()
+            logger.debug("Terminating PyAudio")
+            try:
+                self.audio.terminate()
+            except Exception as e:
+                logger.error(f"Error terminating PyAudio: {e}")
         if self.lock_file.exists():
-            self.lock_file.unlink()
+            logger.debug("Removing lock file")
+            try:
+                self.lock_file.unlink()
+            except Exception as e:
+                logger.error(f"Error removing lock file: {e}")
+        logger.info("Cleanup completed")
 
 
 def signal_handler(signum, _frame):
     """Handle signals to stop or cancel recording."""
+    logger.info(f"Signal {signum} received")
     global recorder, notify_enabled
     if recorder:
         if signum == signal.SIGUSR1:
             # Stop recording normally
+            logger.info("Stopping recording normally (SIGUSR1)")
             recorder.recording = False
         elif signum == signal.SIGTERM:
             # Cancel recording - exit immediately
+            logger.info("Canceling recording (SIGTERM)")
             recorder.recording = False
             if notify_enabled:
                 send_notification(
@@ -286,6 +344,7 @@ def signal_handler(signum, _frame):
 
 def execute_with_text(text, command):
     """Execute a command with text as stdin."""
+    logger.info(f"Executing command: {command}")
     try:
         result = subprocess.run(
             command,
@@ -294,9 +353,11 @@ def execute_with_text(text, command):
             shell=True,
         )
 
+        logger.debug(f"Command completed with return code: {result.returncode}")
         return result.returncode == 0
 
     except Exception as e:
+        logger.error(f"Error executing command: {e}")
         print(f"Error executing command: {e}", file=sys.stderr)
         return False
 
@@ -343,6 +404,7 @@ def process_transcription(
 
 def transcribe_audio(audio_file, model_name="base.en"):
     """Transcribe audio file using whisper.cpp command line."""
+    logger.info(f"Starting transcription of {audio_file} with model {model_name}")
     try:
         # Map model names to model file paths
         model_files = {
@@ -377,18 +439,27 @@ def transcribe_audio(audio_file, model_name="base.en"):
             audio_file,
         ]
 
+        logger.debug(f"Running whisper command: {' '.join(cmd)}")
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        logger.debug(f"Whisper process completed with return code: {result.returncode}")
 
         if result.returncode != 0:
+            logger.error(f"Whisper failed with return code {result.returncode}")
+            logger.error(f"Stderr: {result.stderr}")
             return None
 
         # Check for output file
         txt_file = output_file + ".txt"
+        logger.debug(f"Looking for output file: {txt_file}")
         if Path(txt_file).exists():
+            logger.debug("Reading transcription output")
             with open(txt_file, "r") as f:
                 text = f.read().strip()
             # Clean up the txt file
             Path(txt_file).unlink()
+            logger.info(
+                f"Transcription completed, text length: {len(text) if text else 0}"
+            )
             return text if text else None
         else:
             # Also check current directory
@@ -401,11 +472,13 @@ def transcribe_audio(audio_file, model_name="base.en"):
 
         return None
 
-    except Exception:
+    except Exception as e:
+        logger.error(f"Exception during transcription: {e}")
         return None
 
 
 def main():
+    logger.info("Starting whispertool main function")
     global recorder, notify_enabled
 
     parser = argparse.ArgumentParser(
