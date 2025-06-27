@@ -1,0 +1,540 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.13"
+# dependencies = [
+#     "pyaudio>=0.2.14",
+# ]
+# ///
+# pyright: basic
+import argparse
+import os
+import signal
+import sys
+import tempfile
+import threading
+import time
+import wave
+from pathlib import Path
+
+import subprocess
+import pyaudio
+
+
+class AudioRecorder:
+    def __init__(self, device_id=None):
+        self.recording = False
+        self.audio_data = []
+        self.stream = None
+        self.audio = None
+        self.lock_file = Path("/tmp/whispertool.lock")
+        self.specified_device_id = device_id
+        self.notification_id = None
+
+    def get_16khz_input_device(self):
+        """Find an audio input device that supports 16kHz recording."""
+        audio = pyaudio.PyAudio()
+        try:
+            # If a specific device was requested, try it first
+            if self.specified_device_id is not None:
+                try:
+                    device_info = audio.get_device_info_by_index(
+                        self.specified_device_id
+                    )
+                    max_input_channels = device_info.get("maxInputChannels", 0)
+                    if isinstance(max_input_channels, int) and max_input_channels > 0:
+                        if audio.is_format_supported(
+                            rate=16000,
+                            input_device=self.specified_device_id,
+                            input_channels=1,
+                            input_format=pyaudio.paInt16,
+                        ):
+                            return self.specified_device_id, device_info["name"]
+                except (ValueError, OSError):
+                    pass
+
+            # Try the default device at 16kHz
+            try:
+                default_device_info = audio.get_default_input_device_info()
+                default_device = default_device_info["index"]
+
+                if isinstance(default_device, int) and audio.is_format_supported(
+                    rate=16000,
+                    input_device=default_device,
+                    input_channels=1,
+                    input_format=pyaudio.paInt16,
+                ):
+                    return default_device, default_device_info["name"]
+            except (ValueError, OSError):
+                pass
+
+            # Try all devices at 16kHz
+            for i in range(audio.get_device_count()):
+                device_info = audio.get_device_info_by_index(i)
+                max_input_channels = device_info.get("maxInputChannels", 0)
+                if isinstance(max_input_channels, int) and max_input_channels > 0:
+                    try:
+                        if audio.is_format_supported(
+                            rate=16000,
+                            input_device=i,
+                            input_channels=1,
+                            input_format=pyaudio.paInt16,
+                        ):
+                            return i, device_info["name"]
+                    except (ValueError, OSError):
+                        continue
+
+        finally:
+            audio.terminate()
+        raise RuntimeError("No audio input device supports 16kHz recording")
+
+    def start_recording(self, notify=False):
+        """Start recording audio from the best available input device."""
+        if self.lock_file.exists():
+            # Check if the PID in the lock file is still running
+            try:
+                pid = int(self.lock_file.read_text().strip())
+                # Check if process exists by sending signal 0 (no-op)
+                os.kill(pid, 0)
+                print("Recording already in progress", file=sys.stderr)
+                return False
+            except (ProcessLookupError, ValueError, OSError):
+                # Process doesn't exist or invalid PID, remove stale lock file
+                self.lock_file.unlink()
+                print("Removed stale lock file", file=sys.stderr)
+
+        # Create lock file with PID
+        self.lock_file.write_text(str(os.getpid()))
+
+        self.audio = pyaudio.PyAudio()
+        device_index, _ = self.get_16khz_input_device()
+
+        # Audio recording parameters - optimized for speech recognition
+        chunk = 4096  # Larger chunk size for better quality
+        format = pyaudio.paInt16
+        channels = 1
+        sample_rate = 16000
+
+        self.stream = self.audio.open(
+            format=format,
+            channels=channels,
+            rate=sample_rate,
+            input=True,
+            input_device_index=int(device_index),
+            frames_per_buffer=chunk,
+        )
+
+        # Store the sample rate for saving later
+        self.sample_rate = sample_rate
+
+        self.recording = True
+        self.audio_data = []
+
+        print(
+            "Recording started... Press Ctrl+C or use '--end' to stop recording",
+            file=sys.stderr,
+        )
+
+        if notify:
+            self.notification_id = send_notification(
+                "Recording Started", "Audio recording in progress..."
+            )
+
+        # Start recording in a separate thread
+        def record_audio():
+            while self.recording:
+                try:
+                    if self.stream is not None:
+                        data = self.stream.read(chunk, exception_on_overflow=False)
+                        self.audio_data.append(data)
+                except Exception as e:
+                    print(f"Error during recording: {e}", file=sys.stderr)
+                    break
+
+        record_thread = threading.Thread(target=record_audio)
+        record_thread.daemon = True
+        record_thread.start()
+
+        # Wait for Ctrl+C or signal
+        try:
+            while self.recording:
+                time.sleep(0.1)
+        except KeyboardInterrupt:
+            self.recording = False
+
+        # Wait for recording thread to finish
+        record_thread.join(timeout=1)
+
+        return True
+
+    def stop_recording(self):
+        """Stop recording and return the recorded audio data."""
+        if not self.lock_file.exists():
+            print("No recording in progress", file=sys.stderr)
+            return None
+
+        # Read PID from lock file and send signal
+        try:
+            pid = int(self.lock_file.read_text().strip())
+            os.kill(pid, signal.SIGUSR1)
+
+            # Wait for the process to finish and clean up
+            time.sleep(1)
+            if self.lock_file.exists():
+                self.lock_file.unlink()
+
+        except (ProcessLookupError, ValueError) as e:
+            print(f"Error stopping recording: {e}", file=sys.stderr)
+            if self.lock_file.exists():
+                self.lock_file.unlink()
+
+        return True
+
+    def cancel_recording(self):
+        """Cancel recording in progress without processing."""
+        if not self.lock_file.exists():
+            print("No recording in progress", file=sys.stderr)
+            return None
+
+        # Read PID from lock file and send SIGTERM to cancel
+        try:
+            pid = int(self.lock_file.read_text().strip())
+            os.kill(pid, signal.SIGTERM)
+
+            # Wait for the process to terminate and clean up
+            time.sleep(1)
+            if self.lock_file.exists():
+                self.lock_file.unlink()
+
+        except (ProcessLookupError, ValueError) as e:
+            print(f"Error canceling recording: {e}", file=sys.stderr)
+            if self.lock_file.exists():
+                self.lock_file.unlink()
+
+        return True
+
+    def save_audio(self, filename):
+        """Save recorded audio data to a WAV file with volume normalization."""
+        if not self.audio_data:
+            return None
+
+        # Combine all audio data
+        audio_bytes = b"".join(self.audio_data)
+
+        # Simple volume boost using array operations (no numpy needed)
+        import array
+
+        audio_array = array.array("h")  # signed 16-bit integers
+        audio_array.frombytes(audio_bytes)
+
+        # Calculate current max amplitude
+        max_amplitude = max(abs(x) for x in audio_array)
+
+        if max_amplitude > 0:
+            # Normalize to use more of the dynamic range (but not clip)
+            target_amplitude = 16384  # About 50% of max 16-bit range
+            gain = min(target_amplitude / max_amplitude, 8.0)  # Cap gain at 8x
+
+            # Apply gain to each sample
+            for i in range(len(audio_array)):
+                audio_array[i] = int(audio_array[i] * gain)
+                # Clamp to 16-bit range
+                audio_array[i] = max(-32768, min(32767, audio_array[i]))
+
+            pass
+        else:
+            pass
+
+        with wave.open(filename, "wb") as wf:
+            wf.setnchannels(1)  # mono
+            wf.setsampwidth(2)  # 16-bit
+            wf.setframerate(self.sample_rate)
+            wf.writeframes(audio_array.tobytes())
+
+        return filename
+
+    def cleanup(self):
+        """Clean up audio resources."""
+        self.recording = False
+        if self.stream:
+            self.stream.stop_stream()
+            self.stream.close()
+        if self.audio:
+            self.audio.terminate()
+        if self.lock_file.exists():
+            self.lock_file.unlink()
+
+
+def signal_handler(signum, _frame):
+    """Handle signals to stop or cancel recording."""
+    global recorder, notify_enabled
+    if recorder:
+        if signum == signal.SIGUSR1:
+            # Stop recording normally
+            recorder.recording = False
+        elif signum == signal.SIGTERM:
+            # Cancel recording - exit immediately
+            recorder.recording = False
+            if notify_enabled:
+                send_notification(
+                    "Recording Canceled",
+                    "Audio recording was canceled",
+                    recorder.notification_id,
+                )
+            recorder.cleanup()
+            sys.exit(0)
+
+
+def execute_with_text(text, command):
+    """Execute a command with text as stdin."""
+    try:
+        result = subprocess.run(
+            command,
+            input=text,
+            text=True,
+            shell=True,
+        )
+
+        return result.returncode == 0
+
+    except Exception as e:
+        print(f"Error executing command: {e}", file=sys.stderr)
+        return False
+
+
+def send_notification(title, message, replace_id=None):
+    """Send a desktop notification with optional replacement."""
+    try:
+        cmd = ["notify-send"]
+        if replace_id:
+            cmd.extend(["--replace-id", str(replace_id)])
+        cmd.extend([title, message])
+
+        result = subprocess.run(cmd, timeout=5, capture_output=True, text=True)
+
+        # Return the notification ID for future replacement
+        if result.stdout.strip().isdigit():
+            return int(result.stdout.strip())
+        return replace_id
+    except Exception:
+        # Silently fail if notify-send is not available
+        return None
+
+
+def process_transcription(
+    audio_file, model_name, exec_command=None, notify=False, notification_id=None
+):
+    """Transcribe audio and optionally execute command with the text."""
+    text = transcribe_audio(audio_file, model_name)
+
+    if text == "[BLANK_AUDIO]":
+        send_notification("Transcription Empty", "No speech detected", notification_id)
+        return False
+
+    if text:
+        if notify:
+            send_notification("Transcription Complete", text, notification_id)
+        if exec_command:
+            execute_with_text(text, exec_command)
+        else:
+            print(text)
+        return True
+    return False
+
+
+def transcribe_audio(audio_file, model_name="base.en"):
+    """Transcribe audio file using whisper.cpp command line."""
+    try:
+        # Map model names to model file paths
+        model_files = {
+            "base.en": "/usr/share/whisper.cpp-model-base.en/ggml-base.en.bin",
+            "medium": "/usr/share/whisper.cpp-model-medium/ggml-medium.bin",
+            "large-v3-turbo": "/usr/share/whisper.cpp-model-large-v3-turbo/ggml-large-v3-turbo.bin",
+        }
+
+        # Find the model file for the requested model
+        model_file = model_files.get(model_name)
+
+        # Check if model file exists, fall back to any available one
+        if not model_file or not Path(model_file).exists():
+            for name, file_path in model_files.items():
+                if Path(file_path).exists():
+                    model_file = file_path
+                    break
+
+        if not model_file or not Path(model_file).exists():
+            return None
+
+        # Run whisper-cli command with explicit output file
+        output_file = audio_file.replace(".wav", "")
+        cmd = [
+            "whisper-cli",
+            "-m",
+            model_file,
+            "--output-txt",
+            "--no-timestamps",
+            "-of",
+            output_file,
+            audio_file,
+        ]
+
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+
+        if result.returncode != 0:
+            return None
+
+        # Check for output file
+        txt_file = output_file + ".txt"
+        if Path(txt_file).exists():
+            with open(txt_file, "r") as f:
+                text = f.read().strip()
+            # Clean up the txt file
+            Path(txt_file).unlink()
+            return text if text else None
+        else:
+            # Also check current directory
+            current_dir_txt = Path(audio_file).name.replace(".wav", ".txt")
+            if Path(current_dir_txt).exists():
+                with open(current_dir_txt, "r") as f:
+                    text = f.read().strip()
+                Path(current_dir_txt).unlink()
+                return text if text else None
+
+        return None
+
+    except Exception:
+        return None
+
+
+def main():
+    global recorder, notify_enabled
+
+    parser = argparse.ArgumentParser(
+        description="Audio recording and transcription tool"
+    )
+    parser.add_argument("--end", action="store_true", help="Stop recording")
+    parser.add_argument(
+        "--cancel", action="store_true", help="Cancel recording without processing"
+    )
+    parser.add_argument(
+        "--toggle",
+        action="store_true",
+        help="Toggle recording (stop if running, start if not)",
+    )
+    parser.add_argument(
+        "--exec", type=str, help="Command to execute with transcribed text as stdin"
+    )
+    parser.add_argument(
+        "--notify",
+        action="store_true",
+        help="Show desktop notifications for recording status and transcription result",
+    )
+    parser.add_argument(
+        "--model", default="base.en", help="Whisper model to use (default: base.en)"
+    )
+    parser.add_argument("--device", type=int, help="Audio input device ID to use")
+
+    args = parser.parse_args()
+
+    recorder = AudioRecorder(device_id=args.device)
+    notify_enabled = args.notify
+
+    # Set up signal handlers for stopping and canceling recording
+    signal.signal(signal.SIGUSR1, signal_handler)
+    signal.signal(signal.SIGTERM, signal_handler)
+
+    try:
+        if args.toggle:
+            # Toggle mode: stop if running, start if not
+            if recorder.lock_file.exists():
+                # Check if process is actually running
+                try:
+                    pid = int(recorder.lock_file.read_text().strip())
+                    os.kill(pid, 0)  # Check if process exists
+                    # Process exists, stop it (no command execution in toggle mode when stopping)
+                    recorder.stop_recording()
+                except (ProcessLookupError, ValueError, OSError):
+                    # Process doesn't exist, remove stale lock and start recording
+                    recorder.lock_file.unlink()
+                    # Start recording mode
+                    if not recorder.start_recording(notify=args.notify):
+                        sys.exit(1)
+
+                    # Save recorded audio to temporary file
+                    with tempfile.NamedTemporaryFile(
+                        suffix=".wav", delete=False
+                    ) as tmp_file:
+                        audio_file = recorder.save_audio(tmp_file.name)
+
+                    if audio_file:
+                        # Transcribe the audio and execute command if specified
+                        process_transcription(
+                            audio_file,
+                            args.model,
+                            getattr(args, "exec", None),
+                            notify=args.notify,
+                            notification_id=recorder.notification_id,
+                        )
+
+                        # Clean up temporary file
+                        os.unlink(audio_file)
+            else:
+                # No recording in progress, start recording
+                if not recorder.start_recording(notify=args.notify):
+                    sys.exit(1)
+
+                # Save recorded audio to temporary file
+                with tempfile.NamedTemporaryFile(
+                    suffix=".wav", delete=False
+                ) as tmp_file:
+                    audio_file = recorder.save_audio(tmp_file.name)
+
+                if audio_file:
+                    # Transcribe the audio and execute command if specified
+                    process_transcription(
+                        audio_file,
+                        args.model,
+                        getattr(args, "exec", None),
+                        notify=args.notify,
+                        notification_id=recorder.notification_id,
+                    )
+
+                    # Clean up temporary file
+                    os.unlink(audio_file)
+        elif args.end:
+            # Stop recording mode
+            recorder.stop_recording()
+        elif args.cancel:
+            # Cancel recording mode
+            recorder.cancel_recording()
+        else:
+            # Start recording mode
+            if not recorder.start_recording(notify=args.notify):
+                sys.exit(1)
+
+            # Save recorded audio to temporary file
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp_file:
+                audio_file = recorder.save_audio(tmp_file.name)
+
+            if audio_file:
+                # Transcribe the audio and execute command if specified
+                process_transcription(
+                    audio_file,
+                    args.model,
+                    getattr(args, "exec", None),
+                    notify=args.notify,
+                    notification_id=recorder.notification_id,
+                )
+
+                # Clean up temporary file
+                os.unlink(audio_file)
+
+    except KeyboardInterrupt:
+        pass
+    except Exception:
+        sys.exit(1)
+    finally:
+        recorder.cleanup()
+
+
+if __name__ == "__main__":
+    main()
