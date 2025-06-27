@@ -20,13 +20,7 @@ from pathlib import Path
 
 import subprocess
 import pyaudio
-
-# TOML parsing - use tomllib (Python 3.11+) or fallback to tomli
-try:
-    import tomllib
-except ImportError:
-    import tomli as tomllib
-
+import tomllib
 import tomli_w
 
 # Set up logging
