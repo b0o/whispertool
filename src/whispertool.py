@@ -3,6 +3,7 @@
 # requires-python = ">=3.13"
 # dependencies = [
 #     "pyaudio>=0.2.14",
+#     "tomli-w>=1.0.0",
 # ]
 # ///
 # pyright: basic
@@ -20,6 +21,14 @@ from pathlib import Path
 import subprocess
 import pyaudio
 
+# TOML parsing - use tomllib (Python 3.11+) or fallback to tomli
+try:
+    import tomllib
+except ImportError:
+    import tomli as tomllib
+
+import tomli_w
+
 # Set up logging
 logging.basicConfig(
     level=logging.DEBUG,
@@ -32,8 +41,94 @@ logging.basicConfig(
 logger = logging.getLogger("whispertool")
 
 
+def get_config_dir():
+    """Get XDG config directory for whispertool."""
+    xdg_config_home = os.environ.get("XDG_CONFIG_HOME")
+    if xdg_config_home:
+        return Path(xdg_config_home) / "whispertool"
+    else:
+        return Path.home() / ".config" / "whispertool"
+
+
+def get_default_config():
+    """Get default configuration values."""
+    return {
+        "whisper": {
+            "model": "base.en",
+            "beam_size": 5,
+            "best_of": 5,
+            "temperature": 0.0,
+            "temperature_inc": 0.2,
+            "max_context": 64,
+            "entropy_thold": 2.4,
+            "prompt": "software development programming technical coding computer science API database JSON Python JavaScript TypeScript React Node.js Docker Kubernetes Git GitHub",
+        },
+        "audio": {
+            # Note: device_id omitted - when missing, will auto-detect
+            # sample_rate is hardcoded to 16000 (required by whisper.cpp)
+            "chunk_size": 4096
+        },
+        "notifications": {"enabled": False},
+    }
+
+
+def load_config():
+    """Load configuration from XDG config directory."""
+    config_dir = get_config_dir()
+    config_file = config_dir / "config.toml"
+
+    # Start with default config
+    config = get_default_config()
+
+    if config_file.exists():
+        try:
+            logger.info(f"Loading config from {config_file}")
+            with open(config_file, "rb") as f:
+                user_config = tomllib.load(f)
+
+            # Deep merge user config into default config
+            def merge_config(default, user):
+                for key, value in user.items():
+                    if (
+                        key in default
+                        and isinstance(default[key], dict)
+                        and isinstance(value, dict)
+                    ):
+                        merge_config(default[key], value)
+                    else:
+                        default[key] = value
+
+            merge_config(config, user_config)
+            logger.debug(f"Loaded config: {config}")
+        except (tomllib.TOMLDecodeError, OSError) as e:
+            logger.warning(f"Failed to load config file {config_file}: {e}")
+            logger.info("Using default configuration")
+    else:
+        logger.info(f"No config file found at {config_file}, using defaults")
+
+    return config
+
+
+def save_config(config):
+    """Save configuration to XDG config directory."""
+    config_dir = get_config_dir()
+    config_file = config_dir / "config.toml"
+
+    try:
+        # Create config directory if it doesn't exist
+        config_dir.mkdir(parents=True, exist_ok=True)
+
+        with open(config_file, "wb") as f:
+            tomli_w.dump(config, f)
+        logger.info(f"Config saved to {config_file}")
+        return True
+    except OSError as e:
+        logger.error(f"Failed to save config to {config_file}: {e}")
+        return False
+
+
 class AudioRecorder:
-    def __init__(self, device_id=None):
+    def __init__(self, device_id=None, config=None):
         logger.info(f"Initializing AudioRecorder with device_id={device_id}")
         self.recording = False
         self.audio_data = []
@@ -42,6 +137,7 @@ class AudioRecorder:
         self.lock_file = Path("/tmp/whispertool.lock")
         self.specified_device_id = device_id
         self.notification_id = None
+        self.config = config or {}
 
     def get_16khz_input_device(self):
         """Find an audio input device that supports 16kHz recording."""
@@ -132,10 +228,10 @@ class AudioRecorder:
         device_index, _ = self.get_16khz_input_device()
 
         # Audio recording parameters - optimized for speech recognition
-        chunk = 4096  # Larger chunk size for better quality
+        chunk = self.config.get("audio", {}).get("chunk_size", 4096)
         format = pyaudio.paInt16
         channels = 1
-        sample_rate = 16000
+        sample_rate = 16000  # Required by whisper.cpp - not configurable
 
         self.stream = self.audio.open(
             format=format,
@@ -367,7 +463,9 @@ def send_notification(title, message, replace_id=None):
     try:
         cmd = ["notify-send"]
         if replace_id:
-            cmd.extend(["--replace-id", str(replace_id)])
+            cmd.extend(["-r", str(replace_id)])
+        else:
+            cmd.append("-p")  # Print notification ID for future replacement
         cmd.extend([title, message])
 
         result = subprocess.run(cmd, timeout=5, capture_output=True, text=True)
@@ -382,10 +480,10 @@ def send_notification(title, message, replace_id=None):
 
 
 def process_transcription(
-    audio_file, model_name, exec_command=None, notify=False, notification_id=None
+    audio_file, config, exec_command=None, notify=False, notification_id=None
 ):
     """Transcribe audio and optionally execute command with the text."""
-    text = transcribe_audio(audio_file, model_name)
+    text = transcribe_audio(audio_file, config)
 
     if text == "[BLANK_AUDIO]":
         send_notification("Transcription Empty", "No speech detected", notification_id)
@@ -402,31 +500,51 @@ def process_transcription(
     return False
 
 
-def transcribe_audio(audio_file, model_name="base.en"):
+def transcribe_audio(audio_file, config):
     """Transcribe audio file using whisper.cpp command line."""
+    whisper_config = config.get("whisper", {})
+    model_name = whisper_config.get("model", "base.en")
+
     logger.info(f"Starting transcription of {audio_file} with model {model_name}")
     try:
-        # Map model names to model file paths
-        model_files = {
-            "base.en": "/usr/share/whisper.cpp-model-base.en/ggml-base.en.bin",
-            "medium": "/usr/share/whisper.cpp-model-medium/ggml-medium.bin",
-            "large-v3-turbo": "/usr/share/whisper.cpp-model-large-v3-turbo/ggml-large-v3-turbo.bin",
-        }
+        # Check if model_name is already a full path
+        if model_name.startswith("/") and Path(model_name).exists():
+            model_file = model_name
+        else:
+            # Map model names to model file paths
+            model_files = {
+                "base.en": "/usr/share/whisper.cpp-model-base.en/ggml-base.en.bin",
+                "medium": "/usr/share/whisper.cpp-model-medium/ggml-medium.bin",
+                "large-v3-turbo": "/usr/share/whisper.cpp-model-large-v3-turbo/ggml-large-v3-turbo.bin",
+            }
 
-        # Find the model file for the requested model
-        model_file = model_files.get(model_name)
+            # Find the model file for the requested model
+            model_file = model_files.get(model_name)
 
-        # Check if model file exists, fall back to any available one
+            # Check if model file exists, fall back to any available one
+            if not model_file or not Path(model_file).exists():
+                for name, file_path in model_files.items():
+                    if Path(file_path).exists():
+                        model_file = file_path
+                        break
+
         if not model_file or not Path(model_file).exists():
-            for name, file_path in model_files.items():
-                if Path(file_path).exists():
-                    model_file = file_path
-                    break
+            if model_name.startswith("/"):
+                error_msg = f"Whisper model file not found: {model_name}"
+            else:
+                available_models = [
+                    name for name, path in model_files.items() if Path(path).exists()
+                ]
+                if available_models:
+                    error_msg = f"Whisper model '{model_name}' not found. Available models: {', '.join(available_models)}"
+                else:
+                    error_msg = "No whisper.cpp models found on system. Please install whisper.cpp models."
 
-        if not model_file or not Path(model_file).exists():
-            return None
+            logger.error(error_msg)
+            print(f"Error: {error_msg}", file=sys.stderr)
+            sys.exit(1)
 
-        # Run whisper-cli command with explicit output file
+        # Run whisper-cli command with explicit output file and configurable parameters
         output_file = audio_file.replace(".wav", "")
         cmd = [
             "whisper-cli",
@@ -436,6 +554,24 @@ def transcribe_audio(audio_file, model_name="base.en"):
             "--no-timestamps",
             "-of",
             output_file,
+            # Use configuration parameters for better accuracy
+            "--beam-size",
+            str(whisper_config.get("beam_size", 5)),
+            "--best-of",
+            str(whisper_config.get("best_of", 5)),
+            "--temperature",
+            str(whisper_config.get("temperature", 0.0)),
+            "--temperature-inc",
+            str(whisper_config.get("temperature_inc", 0.2)),
+            "--max-context",
+            str(whisper_config.get("max_context", 64)),
+            "--entropy-thold",
+            str(whisper_config.get("entropy_thold", 2.4)),
+            "--prompt",
+            whisper_config.get(
+                "prompt",
+                "software development programming technical coding computer science API database JSON Python JavaScript TypeScript React Node.js Docker Kubernetes Git GitHub",
+            ),
             audio_file,
         ]
 
@@ -481,6 +617,9 @@ def main():
     logger.info("Starting whispertool main function")
     global recorder, notify_enabled
 
+    # Load configuration
+    config = load_config()
+
     parser = argparse.ArgumentParser(
         description="Audio recording and transcription tool"
     )
@@ -501,15 +640,46 @@ def main():
         action="store_true",
         help="Show desktop notifications for recording status and transcription result",
     )
+    parser.add_argument("--model", help="Whisper model to use (overrides config file)")
     parser.add_argument(
-        "--model", default="base.en", help="Whisper model to use (default: base.en)"
+        "--device",
+        type=int,
+        help="Audio input device ID to use (overrides config file)",
     )
-    parser.add_argument("--device", type=int, help="Audio input device ID to use")
+    parser.add_argument(
+        "--init-config",
+        action="store_true",
+        help="Create default configuration file and exit",
+    )
 
     args = parser.parse_args()
 
-    recorder = AudioRecorder(device_id=args.device)
-    notify_enabled = args.notify
+    # Handle config initialization
+    if args.init_config:
+        config_dir = get_config_dir()
+        config_file = config_dir / "config.toml"
+        if config_file.exists():
+            print(f"Config file already exists at {config_file}")
+        else:
+            if save_config(get_default_config()):
+                print(f"Created default config file at {config_file}")
+            else:
+                print(f"Failed to create config file at {config_file}")
+        sys.exit(0)
+
+    # Apply command line overrides to config
+    if args.model:
+        config["whisper"]["model"] = args.model
+    if args.device is not None:
+        config["audio"]["device_id"] = args.device
+    if args.notify:
+        config["notifications"]["enabled"] = True
+
+    # Use config values for device and notifications
+    device_id = config["audio"].get("device_id")
+    notify_enabled = config["notifications"].get("enabled", False) or args.notify
+
+    recorder = AudioRecorder(device_id=device_id, config=config)
 
     # Set up signal handlers for stopping and canceling recording
     signal.signal(signal.SIGUSR1, signal_handler)
@@ -529,7 +699,7 @@ def main():
                     # Process doesn't exist, remove stale lock and start recording
                     recorder.lock_file.unlink()
                     # Start recording mode
-                    if not recorder.start_recording(notify=args.notify):
+                    if not recorder.start_recording(notify=notify_enabled):
                         sys.exit(1)
 
                     # Save recorded audio to temporary file
@@ -542,9 +712,9 @@ def main():
                         # Transcribe the audio and execute command if specified
                         process_transcription(
                             audio_file,
-                            args.model,
+                            config,
                             getattr(args, "exec", None),
-                            notify=args.notify,
+                            notify=notify_enabled,
                             notification_id=recorder.notification_id,
                         )
 
@@ -552,7 +722,7 @@ def main():
                         os.unlink(audio_file)
             else:
                 # No recording in progress, start recording
-                if not recorder.start_recording(notify=args.notify):
+                if not recorder.start_recording(notify=notify_enabled):
                     sys.exit(1)
 
                 # Save recorded audio to temporary file
@@ -565,9 +735,9 @@ def main():
                     # Transcribe the audio and execute command if specified
                     process_transcription(
                         audio_file,
-                        args.model,
+                        config,
                         getattr(args, "exec", None),
-                        notify=args.notify,
+                        notify=notify_enabled,
                         notification_id=recorder.notification_id,
                     )
 
@@ -581,7 +751,7 @@ def main():
             recorder.cancel_recording()
         else:
             # Start recording mode
-            if not recorder.start_recording(notify=args.notify):
+            if not recorder.start_recording(notify=notify_enabled):
                 sys.exit(1)
 
             # Save recorded audio to temporary file
@@ -592,9 +762,9 @@ def main():
                 # Transcribe the audio and execute command if specified
                 process_transcription(
                     audio_file,
-                    args.model,
+                    config,
                     getattr(args, "exec", None),
-                    notify=args.notify,
+                    notify=notify_enabled,
                     notification_id=recorder.notification_id,
                 )
 
