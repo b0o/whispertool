@@ -58,8 +58,6 @@ def get_default_config():
             "prompt": "software development programming technical coding computer science API database JSON Python JavaScript TypeScript React Node.js Docker Kubernetes Git GitHub",
         },
         "audio": {
-            # Note: device_id omitted - when missing, will auto-detect
-            # sample_rate is hardcoded to 16000 (required by whisper.cpp)
             "chunk_size": 4096
         },
         "notifications": {"enabled": False},
@@ -70,8 +68,6 @@ def load_config():
     """Load configuration from XDG config directory."""
     config_dir = get_config_dir()
     config_file = config_dir / "config.toml"
-
-    # Start with default config
     config = get_default_config()
 
     if config_file.exists():
@@ -80,7 +76,6 @@ def load_config():
             with open(config_file, "rb") as f:
                 user_config = tomllib.load(f)
 
-            # Deep merge user config into default config
             def merge_config(default, user):
                 for key, value in user.items():
                     if (
@@ -109,7 +104,6 @@ def save_config(config):
     config_file = config_dir / "config.toml"
 
     try:
-        # Create config directory if it doesn't exist
         config_dir.mkdir(parents=True, exist_ok=True)
 
         with open(config_file, "wb") as f:
@@ -203,7 +197,6 @@ class AudioRecorder:
     def start_recording(self, notify=False):
         """Start recording audio from the best available input device."""
         if self.lock_file.exists():
-            # Check if the PID in the lock file is still running
             try:
                 pid = int(self.lock_file.read_text().strip())
                 # Check if process exists by sending signal 0 (no-op)
@@ -211,21 +204,18 @@ class AudioRecorder:
                 print("Recording already in progress", file=sys.stderr)
                 return False
             except (ProcessLookupError, ValueError, OSError):
-                # Process doesn't exist or invalid PID, remove stale lock file
                 self.lock_file.unlink()
                 print("Removed stale lock file", file=sys.stderr)
 
-        # Create lock file with PID
         self.lock_file.write_text(str(os.getpid()))
 
         self.audio = pyaudio.PyAudio()
         device_index, _ = self.get_16khz_input_device()
 
-        # Audio recording parameters - optimized for speech recognition
         chunk = self.config.get("audio", {}).get("chunk_size", 4096)
         format = pyaudio.paInt16
         channels = 1
-        sample_rate = 16000  # Required by whisper.cpp - not configurable
+        sample_rate = 16000  # Required by whisper.cpp
 
         self.stream = self.audio.open(
             format=format,
@@ -236,7 +226,6 @@ class AudioRecorder:
             frames_per_buffer=chunk,
         )
 
-        # Store the sample rate for saving later
         self.sample_rate = sample_rate
 
         self.recording = True
@@ -252,7 +241,6 @@ class AudioRecorder:
                 "Recording Started", "Audio recording in progress..."
             )
 
-        # Start recording in a separate thread
         def record_audio():
             while self.recording:
                 try:
@@ -267,14 +255,12 @@ class AudioRecorder:
         record_thread.daemon = True
         record_thread.start()
 
-        # Wait for Ctrl+C or signal
         try:
             while self.recording:
                 time.sleep(0.1)
         except KeyboardInterrupt:
             self.recording = False
 
-        # Wait for recording thread to finish
         logger.debug("Waiting for recording thread to finish")
         record_thread.join(timeout=1)
         if record_thread.is_alive():
@@ -348,16 +334,12 @@ class AudioRecorder:
         if not self.audio_data:
             return None
 
-        # Combine all audio data
         audio_bytes = b"".join(self.audio_data)
 
-        # Simple volume boost using array operations (no numpy needed)
         import array
-
         audio_array = array.array("h")  # signed 16-bit integers
         audio_array.frombytes(audio_bytes)
 
-        # Calculate current max amplitude
         max_amplitude = max(abs(x) for x in audio_array)
 
         if max_amplitude > 0:
@@ -365,19 +347,13 @@ class AudioRecorder:
             target_amplitude = 16384  # About 50% of max 16-bit range
             gain = min(target_amplitude / max_amplitude, 8.0)  # Cap gain at 8x
 
-            # Apply gain to each sample
             for i in range(len(audio_array)):
                 audio_array[i] = int(audio_array[i] * gain)
-                # Clamp to 16-bit range
-                audio_array[i] = max(-32768, min(32767, audio_array[i]))
-
-            pass
-        else:
-            pass
+                audio_array[i] = max(-32768, min(32767, audio_array[i]))  # Clamp to 16-bit range
 
         with wave.open(filename, "wb") as wf:
-            wf.setnchannels(1)  # mono
-            wf.setsampwidth(2)  # 16-bit
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
             wf.setframerate(self.sample_rate)
             wf.writeframes(audio_array.tobytes())
 
@@ -505,17 +481,14 @@ def transcribe_audio(audio_file, config):
         if model_name.startswith("/") and Path(model_name).exists():
             model_file = model_name
         else:
-            # Map model names to model file paths
             model_files = {
                 "base.en": "/usr/share/whisper.cpp-model-base.en/ggml-base.en.bin",
                 "medium": "/usr/share/whisper.cpp-model-medium/ggml-medium.bin",
                 "large-v3-turbo": "/usr/share/whisper.cpp-model-large-v3-turbo/ggml-large-v3-turbo.bin",
             }
 
-            # Find the model file for the requested model
             model_file = model_files.get(model_name)
 
-            # Check if model file exists, fall back to any available one
             if not model_file or not Path(model_file).exists():
                 for name, file_path in model_files.items():
                     if Path(file_path).exists():
@@ -538,7 +511,6 @@ def transcribe_audio(audio_file, config):
             print(f"Error: {error_msg}", file=sys.stderr)
             sys.exit(1)
 
-        # Run whisper-cli command with explicit output file and configurable parameters
         output_file = audio_file.replace(".wav", "")
         cmd = [
             "whisper-cli",
@@ -548,7 +520,6 @@ def transcribe_audio(audio_file, config):
             "--no-timestamps",
             "-of",
             output_file,
-            # Use configuration parameters for better accuracy
             "--beam-size",
             str(whisper_config.get("beam_size", 5)),
             "--best-of",
