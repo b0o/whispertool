@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import wave
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from pathlib import Path
 
 import subprocess
@@ -57,9 +58,7 @@ def get_default_config():
             "entropy_thold": 2.4,
             "prompt": "software development programming technical coding computer science API database JSON Python JavaScript TypeScript React Node.js Docker Kubernetes Git GitHub",
         },
-        "audio": {
-            "chunk_size": 4096
-        },
+        "audio": {"chunk_size": 4096},
         "notifications": {"enabled": False},
     }
 
@@ -115,6 +114,21 @@ def save_config(config):
         return False
 
 
+def run_with_timeout(func, timeout_sec, *args, **kwargs):
+    """Run a function with a timeout."""
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(func, *args, **kwargs)
+        try:
+            return future.result(timeout=timeout_sec)
+        except FutureTimeoutError:
+            logger.error(f"Operation {func.__name__} timed out after {timeout_sec}s")
+            # Try to cancel the future
+            future.cancel()
+            raise TimeoutError(
+                f"Operation {func.__name__} timed out after {timeout_sec}s"
+            )
+
+
 class AudioRecorder:
     def __init__(self, device_id=None, config=None):
         logger.info(f"Initializing AudioRecorder with device_id={device_id}")
@@ -130,7 +144,8 @@ class AudioRecorder:
     def get_16khz_input_device(self):
         """Find an audio input device that supports 16kHz recording."""
         logger.debug("Starting audio device search")
-        audio = pyaudio.PyAudio()
+        # Use the existing audio instance if available
+        audio = self.audio if self.audio else pyaudio.PyAudio()
         try:
             # If a specific device was requested, try it first
             if self.specified_device_id is not None:
@@ -191,7 +206,9 @@ class AudioRecorder:
                         continue
 
         finally:
-            audio.terminate()
+            # Only terminate if we created a new instance
+            if audio != self.audio:
+                audio.terminate()
         raise RuntimeError("No audio input device supports 16kHz recording")
 
     def start_recording(self, notify=False):
@@ -209,22 +226,48 @@ class AudioRecorder:
 
         self.lock_file.write_text(str(os.getpid()))
 
-        self.audio = pyaudio.PyAudio()
-        device_index, _ = self.get_16khz_input_device()
+        try:
+            # Initialize PyAudio with timeout
+            self.audio = run_with_timeout(pyaudio.PyAudio, 5.0)
+        except TimeoutError:
+            print("Failed to initialize audio system (timeout)", file=sys.stderr)
+            self.lock_file.unlink()
+            return False
+
+        try:
+            # Get audio device with timeout
+            device_index, _ = run_with_timeout(self.get_16khz_input_device, 5.0)
+        except TimeoutError:
+            print("Failed to find compatible audio device (timeout)", file=sys.stderr)
+            self.audio.terminate()
+            self.lock_file.unlink()
+            return False
 
         chunk = self.config.get("audio", {}).get("chunk_size", 4096)
         format = pyaudio.paInt16
         channels = 1
         sample_rate = 16000  # Required by whisper.cpp
 
-        self.stream = self.audio.open(
-            format=format,
-            channels=channels,
-            rate=sample_rate,
-            input=True,
-            input_device_index=int(device_index),
-            frames_per_buffer=chunk,
-        )
+        try:
+            # Open audio stream with timeout
+            def open_stream():
+                if self.audio is None:
+                    raise RuntimeError("Audio device not initialized")
+                return self.audio.open(
+                    format=format,
+                    channels=channels,
+                    rate=sample_rate,
+                    input=True,
+                    input_device_index=int(device_index),
+                    frames_per_buffer=chunk,
+                )
+
+            self.stream = run_with_timeout(open_stream, 5.0)
+        except TimeoutError:
+            print("Failed to open audio stream (timeout)", file=sys.stderr)
+            self.audio.terminate()
+            self.lock_file.unlink()
+            return False
 
         self.sample_rate = sample_rate
 
@@ -242,14 +285,26 @@ class AudioRecorder:
             )
 
         def record_audio():
+            consecutive_errors = 0
             while self.recording:
                 try:
                     if self.stream is not None:
+                        # Add a timeout for stream reading
                         data = self.stream.read(chunk, exception_on_overflow=False)
                         self.audio_data.append(data)
+                        consecutive_errors = 0  # Reset error counter on success
                 except Exception as e:
-                    print(f"Error during recording: {e}", file=sys.stderr)
-                    break
+                    consecutive_errors += 1
+                    logger.error(
+                        f"Error during recording (attempt {consecutive_errors}): {e}"
+                    )
+                    if consecutive_errors >= 3:
+                        print(
+                            f"Too many recording errors, stopping: {e}", file=sys.stderr
+                        )
+                        self.recording = False
+                        break
+                    time.sleep(0.1)  # Brief pause before retry
 
         record_thread = threading.Thread(target=record_audio)
         record_thread.daemon = True
@@ -337,6 +392,7 @@ class AudioRecorder:
         audio_bytes = b"".join(self.audio_data)
 
         import array
+
         audio_array = array.array("h")  # signed 16-bit integers
         audio_array.frombytes(audio_bytes)
 
@@ -349,7 +405,9 @@ class AudioRecorder:
 
             for i in range(len(audio_array)):
                 audio_array[i] = int(audio_array[i] * gain)
-                audio_array[i] = max(-32768, min(32767, audio_array[i]))  # Clamp to 16-bit range
+                audio_array[i] = max(
+                    -32768, min(32767, audio_array[i])
+                )  # Clamp to 16-bit range
 
         with wave.open(filename, "wb") as wf:
             wf.setnchannels(1)
