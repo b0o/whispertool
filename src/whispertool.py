@@ -27,7 +27,7 @@ import tomli_w
 # Set up logging
 logging.basicConfig(
     level=logging.DEBUG,
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    format="%(asctime)s - PID:%(process)d - %(name)s - %(levelname)s - %(message)s",
     handlers=[
         logging.FileHandler("/tmp/whispertool.log"),
         logging.StreamHandler(sys.stderr),
@@ -637,7 +637,7 @@ def transcribe_audio(audio_file, config):
 
 
 def main():
-    logger.info("Starting whispertool main function")
+    logger.info(f"Starting whispertool main function with args: {sys.argv}")
     global recorder, notify_enabled
 
     # Load configuration
