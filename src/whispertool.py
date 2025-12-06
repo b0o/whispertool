@@ -688,6 +688,11 @@ def main():
         action="store_true",
         help="Create default configuration file and exit",
     )
+    parser.add_argument(
+        "--print-device",
+        action="store_true",
+        help="Print the audio device that would be used and exit",
+    )
 
     args = parser.parse_args()
 
@@ -702,6 +707,25 @@ def main():
                 print(f"Created default config file at {config_file}")
             else:
                 print(f"Failed to create config file at {config_file}")
+        sys.exit(0)
+
+    # Handle print-device
+    if args.print_device:
+        # Apply device override from command line if provided
+        device_id = (
+            args.device if args.device is not None else config["audio"].get("device_id")
+        )
+        try:
+            recorder = AudioRecorder(device_id=device_id, config=config)
+            recorder.audio = pyaudio.PyAudio()
+            try:
+                dev_index, dev_name = recorder.get_16khz_input_device()
+                print(f"{dev_index}: {dev_name}")
+            finally:
+                recorder.audio.terminate()
+        except RuntimeError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
         sys.exit(0)
 
     # Apply command line overrides to config
