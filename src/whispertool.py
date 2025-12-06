@@ -35,6 +35,80 @@ logging.basicConfig(
 )
 logger = logging.getLogger("whispertool")
 
+# Lock file path for recording state management
+LOCK_FILE_PATH = Path("/tmp/whispertool.lock")
+
+
+def is_recording_in_progress():
+    """Check if recording is currently in progress."""
+    if not LOCK_FILE_PATH.exists():
+        return False
+
+    try:
+        pid = int(LOCK_FILE_PATH.read_text().strip())
+        # Check if process exists by sending signal 0 (no-op)
+        os.kill(pid, 0)
+        logger.debug(f"Recording in progress with PID {pid}")
+        return True
+    except (ProcessLookupError, ValueError, OSError):
+        logger.debug("Removing stale lock file")
+        LOCK_FILE_PATH.unlink()
+        return False
+
+
+def stop_recording_process():
+    """Stop recording process by sending SIGUSR1 signal."""
+    if not LOCK_FILE_PATH.exists():
+        logger.warning("No lock file found, no recording in progress")
+        print("No recording in progress", file=sys.stderr)
+        return False
+
+    try:
+        pid = int(LOCK_FILE_PATH.read_text().strip())
+        logger.debug(f"Sending SIGUSR1 to PID {pid}")
+        os.kill(pid, signal.SIGUSR1)
+
+        # Wait for the process to finish and clean up
+        logger.debug("Waiting for process to finish")
+        time.sleep(1)
+        if LOCK_FILE_PATH.exists():
+            logger.debug("Removing lock file")
+            LOCK_FILE_PATH.unlink()
+        return True
+    except (ProcessLookupError, ValueError) as e:
+        logger.error(f"Error stopping recording: {e}")
+        print(f"Error stopping recording: {e}", file=sys.stderr)
+        if LOCK_FILE_PATH.exists():
+            LOCK_FILE_PATH.unlink()
+        return False
+
+
+def cancel_recording_process():
+    """Cancel recording process by sending SIGTERM signal."""
+    if not LOCK_FILE_PATH.exists():
+        logger.warning("No lock file found, no recording in progress")
+        print("No recording in progress", file=sys.stderr)
+        return False
+
+    try:
+        pid = int(LOCK_FILE_PATH.read_text().strip())
+        logger.debug(f"Sending SIGTERM to PID {pid}")
+        os.kill(pid, signal.SIGTERM)
+
+        # Wait for the process to terminate and clean up
+        logger.debug("Waiting for process to terminate")
+        time.sleep(1)
+        if LOCK_FILE_PATH.exists():
+            logger.debug("Removing lock file")
+            LOCK_FILE_PATH.unlink()
+        return True
+    except (ProcessLookupError, ValueError) as e:
+        logger.error(f"Error canceling recording: {e}")
+        print(f"Error canceling recording: {e}", file=sys.stderr)
+        if LOCK_FILE_PATH.exists():
+            LOCK_FILE_PATH.unlink()
+        return False
+
 
 def get_config_dir():
     """Get XDG config directory for whispertool."""
@@ -136,7 +210,6 @@ class AudioRecorder:
         self.audio_data = []
         self.stream = None
         self.audio = None
-        self.lock_file = Path("/tmp/whispertool.lock")
         self.specified_device_id = device_id
         self.notification_id = None
         self.config = config or {}
@@ -213,25 +286,25 @@ class AudioRecorder:
 
     def start_recording(self, notify=False):
         """Start recording audio from the best available input device."""
-        if self.lock_file.exists():
+        if LOCK_FILE_PATH.exists():
             try:
-                pid = int(self.lock_file.read_text().strip())
+                pid = int(LOCK_FILE_PATH.read_text().strip())
                 # Check if process exists by sending signal 0 (no-op)
                 os.kill(pid, 0)
                 print("Recording already in progress", file=sys.stderr)
                 return False
             except (ProcessLookupError, ValueError, OSError):
-                self.lock_file.unlink()
+                LOCK_FILE_PATH.unlink()
                 print("Removed stale lock file", file=sys.stderr)
 
-        self.lock_file.write_text(str(os.getpid()))
+        LOCK_FILE_PATH.write_text(str(os.getpid()))
 
         try:
             # Initialize PyAudio with timeout
             self.audio = run_with_timeout(pyaudio.PyAudio, 5.0)
         except TimeoutError:
             print("Failed to initialize audio system (timeout)", file=sys.stderr)
-            self.lock_file.unlink()
+            LOCK_FILE_PATH.unlink()
             return False
 
         try:
@@ -240,7 +313,7 @@ class AudioRecorder:
         except TimeoutError:
             print("Failed to find compatible audio device (timeout)", file=sys.stderr)
             self.audio.terminate()
-            self.lock_file.unlink()
+            LOCK_FILE_PATH.unlink()
             return False
 
         chunk = self.config.get("audio", {}).get("chunk_size", 4096)
@@ -266,7 +339,7 @@ class AudioRecorder:
         except TimeoutError:
             print("Failed to open audio stream (timeout)", file=sys.stderr)
             self.audio.terminate()
-            self.lock_file.unlink()
+            LOCK_FILE_PATH.unlink()
             return False
 
         self.sample_rate = sample_rate
@@ -324,66 +397,6 @@ class AudioRecorder:
         logger.info("Recording process completed")
         return True
 
-    def stop_recording(self):
-        """Stop recording and return the recorded audio data."""
-        logger.info("Attempting to stop recording")
-        if not self.lock_file.exists():
-            logger.warning("No lock file found, no recording in progress")
-            print("No recording in progress", file=sys.stderr)
-            return None
-
-        # Read PID from lock file and send signal
-        try:
-            pid = int(self.lock_file.read_text().strip())
-            logger.debug(f"Sending SIGUSR1 to PID {pid}")
-            os.kill(pid, signal.SIGUSR1)
-
-            # Wait for the process to finish and clean up
-            logger.debug("Waiting for process to finish")
-            time.sleep(1)
-            if self.lock_file.exists():
-                logger.debug("Removing lock file")
-                self.lock_file.unlink()
-
-        except (ProcessLookupError, ValueError) as e:
-            logger.error(f"Error stopping recording: {e}")
-            print(f"Error stopping recording: {e}", file=sys.stderr)
-            if self.lock_file.exists():
-                self.lock_file.unlink()
-
-        logger.info("Stop recording completed")
-        return True
-
-    def cancel_recording(self):
-        """Cancel recording in progress without processing."""
-        logger.info("Attempting to cancel recording")
-        if not self.lock_file.exists():
-            logger.warning("No lock file found, no recording in progress")
-            print("No recording in progress", file=sys.stderr)
-            return None
-
-        # Read PID from lock file and send SIGTERM to cancel
-        try:
-            pid = int(self.lock_file.read_text().strip())
-            logger.debug(f"Sending SIGTERM to PID {pid}")
-            os.kill(pid, signal.SIGTERM)
-
-            # Wait for the process to terminate and clean up
-            logger.debug("Waiting for process to terminate")
-            time.sleep(1)
-            if self.lock_file.exists():
-                logger.debug("Removing lock file")
-                self.lock_file.unlink()
-
-        except (ProcessLookupError, ValueError) as e:
-            logger.error(f"Error canceling recording: {e}")
-            print(f"Error canceling recording: {e}", file=sys.stderr)
-            if self.lock_file.exists():
-                self.lock_file.unlink()
-
-        logger.info("Cancel recording completed")
-        return True
-
     def save_audio(self, filename):
         """Save recorded audio data to a WAV file with volume normalization."""
         if not self.audio_data:
@@ -434,10 +447,10 @@ class AudioRecorder:
                 self.audio.terminate()
             except Exception as e:
                 logger.error(f"Error terminating PyAudio: {e}")
-        if self.lock_file.exists():
+        if LOCK_FILE_PATH.exists():
             logger.debug("Removing lock file")
             try:
-                self.lock_file.unlink()
+                LOCK_FILE_PATH.unlink()
             except Exception as e:
                 logger.error(f"Error removing lock file: {e}")
         logger.info("Cleanup completed")
@@ -447,14 +460,15 @@ def signal_handler(signum, _frame):
     """Handle signals to stop or cancel recording."""
     logger.info(f"Signal {signum} received")
     global recorder, notify_enabled
-    if recorder:
-        if signum == signal.SIGUSR1:
-            # Stop recording normally
-            logger.info("Stopping recording normally (SIGUSR1)")
+    if signum == signal.SIGUSR1:
+        # Stop recording normally
+        logger.info("Stopping recording normally (SIGUSR1)")
+        if recorder:
             recorder.recording = False
-        elif signum == signal.SIGTERM:
-            # Cancel recording - exit immediately
-            logger.info("Canceling recording (SIGTERM)")
+    elif signum == signal.SIGTERM:
+        # Cancel recording - exit immediately
+        logger.info("Canceling recording (SIGTERM)")
+        if recorder:
             recorder.recording = False
             if notify_enabled:
                 send_notification(
@@ -463,7 +477,7 @@ def signal_handler(signum, _frame):
                     recorder.notification_id,
                 )
             recorder.cleanup()
-            sys.exit(0)
+        sys.exit(0)
 
 
 def execute_with_text(text, command):
@@ -702,7 +716,7 @@ def main():
     device_id = config["audio"].get("device_id")
     notify_enabled = config["notifications"].get("enabled", False) or args.notify
 
-    recorder = AudioRecorder(device_id=device_id, config=config)
+    recorder = None
 
     # Set up signal handlers for stopping and canceling recording
     signal.signal(signal.SIGUSR1, signal_handler)
@@ -711,40 +725,12 @@ def main():
     try:
         if args.toggle:
             # Toggle mode: stop if running, start if not
-            if recorder.lock_file.exists():
-                # Check if process is actually running
-                try:
-                    pid = int(recorder.lock_file.read_text().strip())
-                    os.kill(pid, 0)  # Check if process exists
-                    # Process exists, stop it (no command execution in toggle mode when stopping)
-                    recorder.stop_recording()
-                except (ProcessLookupError, ValueError, OSError):
-                    # Process doesn't exist, remove stale lock and start recording
-                    recorder.lock_file.unlink()
-                    # Start recording mode
-                    if not recorder.start_recording(notify=notify_enabled):
-                        sys.exit(1)
-
-                    # Save recorded audio to temporary file
-                    with tempfile.NamedTemporaryFile(
-                        suffix=".wav", delete=False
-                    ) as tmp_file:
-                        audio_file = recorder.save_audio(tmp_file.name)
-
-                    if audio_file:
-                        # Transcribe the audio and execute command if specified
-                        process_transcription(
-                            audio_file,
-                            config,
-                            getattr(args, "exec", None),
-                            notify=notify_enabled,
-                            notification_id=recorder.notification_id,
-                        )
-
-                        # Clean up temporary file
-                        os.unlink(audio_file)
+            if is_recording_in_progress():
+                # Process exists, stop it (no command execution in toggle mode when stopping)
+                stop_recording_process()
             else:
                 # No recording in progress, start recording
+                recorder = AudioRecorder(device_id=device_id, config=config)
                 if not recorder.start_recording(notify=notify_enabled):
                     sys.exit(1)
 
@@ -768,12 +754,13 @@ def main():
                     os.unlink(audio_file)
         elif args.end:
             # Stop recording mode
-            recorder.stop_recording()
+            stop_recording_process()
         elif args.cancel:
             # Cancel recording mode
-            recorder.cancel_recording()
+            cancel_recording_process()
         else:
             # Start recording mode
+            recorder = AudioRecorder(device_id=device_id, config=config)
             if not recorder.start_recording(notify=notify_enabled):
                 sys.exit(1)
 
@@ -799,7 +786,8 @@ def main():
     except Exception:
         sys.exit(1)
     finally:
-        recorder.cleanup()
+        if recorder:
+            recorder.cleanup()
 
 
 if __name__ == "__main__":

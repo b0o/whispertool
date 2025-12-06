@@ -109,6 +109,7 @@ uv run src/whispertool.py --exec "notify-send 'Speech:' \"\$(cat)\""
 
 ## Development Notes
 
+- **Check python code with ruff and basedpyright**: Lint and type-check Python scripts using these tools
 - Passes both basedpyright (type checking) and ruff (linting)
 - Uses proper signal handling for cross-process communication
 - Implements volume normalization without external dependencies
