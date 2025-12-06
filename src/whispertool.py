@@ -204,13 +204,16 @@ def run_with_timeout(func, timeout_sec, *args, **kwargs):
 
 
 class AudioRecorder:
-    def __init__(self, device_id=None, config=None):
-        logger.info(f"Initializing AudioRecorder with device_id={device_id}")
+    def __init__(self, device_id=None, device_name=None, config=None):
+        logger.info(
+            f"Initializing AudioRecorder with device_id={device_id}, device_name={device_name}"
+        )
         self.recording = False
         self.audio_data = []
         self.stream = None
         self.audio = None
         self.specified_device_id = device_id
+        self.specified_device_name = device_name
         self.notification_id = None
         self.config = config or {}
 
@@ -220,7 +223,7 @@ class AudioRecorder:
         # Use the existing audio instance if available
         audio = self.audio if self.audio else pyaudio.PyAudio()
         try:
-            # If a specific device was requested, try it first
+            # If a specific device ID was requested, try it first
             if self.specified_device_id is not None:
                 try:
                     device_info = audio.get_device_info_by_index(
@@ -240,6 +243,36 @@ class AudioRecorder:
                             return self.specified_device_id, device_info["name"]
                 except (ValueError, OSError):
                     pass
+
+            # If a device name pattern was specified, search for it
+            if self.specified_device_name is not None:
+                name_pattern = self.specified_device_name.lower()
+                for i in range(audio.get_device_count()):
+                    try:
+                        device_info = audio.get_device_info_by_index(i)
+                        device_name = device_info.get("name", "")
+                        max_input_channels = device_info.get("maxInputChannels", 0)
+                        if (
+                            isinstance(max_input_channels, int)
+                            and max_input_channels > 0
+                            and isinstance(device_name, str)
+                            and name_pattern in device_name.lower()
+                        ):
+                            if audio.is_format_supported(
+                                rate=16000,
+                                input_device=i,
+                                input_channels=1,
+                                input_format=pyaudio.paInt16,
+                            ):
+                                logger.info(
+                                    f"Using device matching '{self.specified_device_name}': {i}: {device_name}"
+                                )
+                                return i, device_name
+                    except (ValueError, OSError):
+                        continue
+                logger.warning(
+                    f"No device found matching name pattern '{self.specified_device_name}'"
+                )
 
             # Try the default device at 16kHz
             try:
@@ -684,6 +717,11 @@ def main():
         help="Audio input device ID to use (overrides config file)",
     )
     parser.add_argument(
+        "--device-name",
+        type=str,
+        help="Audio input device name pattern to match (case-insensitive, overrides --device)",
+    )
+    parser.add_argument(
         "--init-config",
         action="store_true",
         help="Create default configuration file and exit",
@@ -715,8 +753,15 @@ def main():
         device_id = (
             args.device if args.device is not None else config["audio"].get("device_id")
         )
+        device_name = (
+            args.device_name
+            if args.device_name is not None
+            else config["audio"].get("device_name")
+        )
         try:
-            recorder = AudioRecorder(device_id=device_id, config=config)
+            recorder = AudioRecorder(
+                device_id=device_id, device_name=device_name, config=config
+            )
             recorder.audio = pyaudio.PyAudio()
             try:
                 dev_index, dev_name = recorder.get_16khz_input_device()
@@ -733,11 +778,14 @@ def main():
         config["whisper"]["model"] = args.model
     if args.device is not None:
         config["audio"]["device_id"] = args.device
+    if args.device_name is not None:
+        config["audio"]["device_name"] = args.device_name
     if args.notify:
         config["notifications"]["enabled"] = True
 
     # Use config values for device and notifications
     device_id = config["audio"].get("device_id")
+    device_name = config["audio"].get("device_name")
     notify_enabled = config["notifications"].get("enabled", False) or args.notify
 
     recorder = None
@@ -754,7 +802,9 @@ def main():
                 stop_recording_process()
             else:
                 # No recording in progress, start recording
-                recorder = AudioRecorder(device_id=device_id, config=config)
+                recorder = AudioRecorder(
+                    device_id=device_id, device_name=device_name, config=config
+                )
                 if not recorder.start_recording(notify=notify_enabled):
                     sys.exit(1)
 
@@ -784,7 +834,9 @@ def main():
             cancel_recording_process()
         else:
             # Start recording mode
-            recorder = AudioRecorder(device_id=device_id, config=config)
+            recorder = AudioRecorder(
+                device_id=device_id, device_name=device_name, config=config
+            )
             if not recorder.start_recording(notify=notify_enabled):
                 sys.exit(1)
 
